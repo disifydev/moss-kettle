@@ -1,0 +1,93 @@
+name: batch
+# Every 15 min: look for a pending job in the source repo; if one is found, build it and push the result back.
+# Nothing from the job is printed or stored here.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+concurrency: batch
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions:
+      contents: write
+    steps:
+      - name: find
+        id: find
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$SRC_KEY" > ~/.ssh/k && chmod 600 ~/.ssh/k
+          ssh-keyscan -q github.com >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/k -o IdentitiesOnly=yes"
+          job=""
+          for br in $(git ls-remote --heads "git@github.com:$SRC_REPO.git" 'seriya-*' | awk '{print $2}' | sed 's#refs/heads/##'); do
+            n=${br#seriya-}
+            rm -rf /tmp/p && git clone -q --depth 1 -b "$br" "git@github.com:$SRC_REPO.git" /tmp/p >/dev/null 2>&1 || continue
+            if [ -f "/tmp/p/tz/seriya-$n/GO" ] && [ ! -f "/tmp/p/out/DONE-$n" ] && [ ! -f "/tmp/p/out/FAIL-$n" ]; then job=$n; break; fi
+          done
+          echo "job=$job" >> "$GITHUB_OUTPUT"
+          if [ -n "$job" ]; then mv /tmp/p "$GITHUB_WORKSPACE/src"; echo "N=$job" >> "$GITHUB_ENV"; echo "job $job"; else echo "idle"; fi
+      - uses: actions/setup-node@v4
+        if: steps.find.outputs.job != ''
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        if: steps.find.outputs.job != ''
+        with:
+          path: ~/.cache/huggingface
+          key: w-small
+      - name: deps
+        if: steps.find.outputs.job != ''
+        run: |
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq ffmpeg fonts-noto-color-emoji >/dev/null 2>&1
+          cd src/work/2d && npm ci --silent >/dev/null 2>&1 && cd -
+          pip install -q faster-whisper numpy pillow >/dev/null 2>&1
+          npm i -g @anthropic-ai/claude-code >/dev/null 2>&1
+          python3 -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')" >/dev/null 2>&1
+          echo ok
+      - name: work
+        if: steps.find.outputs.job != ''
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CHROME: /usr/bin/google-chrome
+        run: |
+          cd src
+          sed "s/{N}/$N/g; s/{N+1}/$((N+1))/g" ci/seriya-prompt.md > /tmp/prompt.md
+          claude -p "$(cat /tmp/prompt.md)" --model claude-opus-5-5 --permission-mode bypassPermissions \
+            --max-turns 600 --output-format stream-json --verbose > /tmp/c.jsonl 2>&1 || true
+          mkdir -p out/logs && gzip -c /tmp/c.jsonl > "out/logs/build-$N.jsonl.gz"
+          echo done
+      - name: push
+        if: always() && steps.find.outputs.job != ''
+        run: |
+          cd src
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/k -o IdentitiesOnly=yes"
+          git config user.name "reed-seriya-bot" && git config user.email "actions@users.noreply.github.com"
+          git fetch -q --unshallow 2>/dev/null || true
+          git add -A work tz SYUZHET-BIBLIYA.md >/dev/null 2>&1 || true
+          git commit -qm "Серия $N: код и библия" >/dev/null 2>&1 || true
+          git fetch -q origin main >/dev/null 2>&1 && git rebase -q origin/main >/dev/null 2>&1 && git push -q origin HEAD:main >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true
+          mkdir -p out/cover
+          if [ -s "out/posledniy-online-seriya-$N.mp4" ] && [ -s "out/cover/cover-seriya-$N.jpg" ]; then echo ok > "out/DONE-$N"; else echo fail > "out/FAIL-$N"; fi
+          git add -f "out/posledniy-online-seriya-$N.mp4" out/cover/cover-seriya-$N.* "out/cover/opisanie-seriya-$N.md" "out/OTCHET-seriya-$N.md" "out/logs/build-$N.jsonl.gz" out/DONE-$N out/FAIL-$N >/dev/null 2>&1 || true
+          git commit -qm "Серия $N: результат" >/dev/null 2>&1 || true
+          git push -q -f origin "HEAD:seriya-$N" >/dev/null 2>&1 && echo pushed
+      - name: cleanup
+        if: always()
+        run: rm -rf ~/.ssh/k src /tmp/c.jsonl /tmp/prompt.md
+  keepalive:
+    # scheduled workflows are paused after 60 days without commits — touch a stamp on the 1st of each month
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          if [ "$(date -u +%d%H%M)" \< "010030" ]; then
+            date -u +%F > .stamp && git config user.name bot && git config user.email bot@users.noreply.github.com
+            git add .stamp && git commit -qm stamp && git push -q
+          fi
