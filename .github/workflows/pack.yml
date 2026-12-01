@@ -1,0 +1,29 @@
+name: pack
+on:
+  workflow_dispatch:
+    inputs:
+      n:
+        required: true
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: run
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          N: ${{ inputs.n }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$SRC_KEY" > ~/.ssh/k && chmod 600 ~/.ssh/k
+          ssh-keyscan -q github.com >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/k -o IdentitiesOnly=yes"
+          git clone -q --depth 1 -b "seriya-$N" "git@github.com:$SRC_REPO.git" src >/dev/null 2>&1
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1
+          cd src/out && I=posledniy-online-seriya-$N.mp4; O=posledniy-online-seriya-$N-tg.mp4
+          ffmpeg -v error -y -i $I -c:v libx264 -preset slow -b:v 2900k -pass 1 -an -f null /dev/null
+          ffmpeg -v error -y -i $I -c:v libx264 -preset slow -b:v 2900k -pass 2 -c:a aac -b:a 160k -movflags +faststart $O
+          ls -la $O | awk '{print $5}'
+          git config user.name "reed-seriya-bot" && git config user.email "actions@users.noreply.github.com"
+          git add -f $O && git commit -qm "Серия $N: копия для Telegram" && git push -q origin "HEAD:seriya-$N" >/dev/null 2>&1 && echo pushed
+          rm -rf ~/.ssh/k
