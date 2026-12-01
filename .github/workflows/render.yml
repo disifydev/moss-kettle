@@ -1,0 +1,65 @@
+name: render
+# Manual: render an already-prepared job branch and push the result back. Nothing from the job is printed here.
+on:
+  workflow_dispatch:
+    inputs:
+      n:
+        description: job number
+        required: true
+jobs:
+  r:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: fetch
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          N: ${{ inputs.n }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$SRC_KEY" > ~/.ssh/k && chmod 600 ~/.ssh/k
+          ssh-keyscan -q github.com >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/k -o IdentitiesOnly=yes"
+          git clone -q --depth 1 -b "seriya-$N" "git@github.com:$SRC_REPO.git" src >/dev/null 2>&1 && echo ok
+      - name: deps
+        run: |
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq ffmpeg fonts-noto-color-emoji >/dev/null 2>&1
+          cd src/work/2d && npm ci --silent >/dev/null 2>&1 && cd - >/dev/null
+          pip install -q numpy pillow >/dev/null 2>&1
+          echo ok
+      - name: build
+        env:
+          N: ${{ inputs.n }}
+          CHROME: /usr/bin/google-chrome
+        run: |
+          cd src/work/2d
+          T=$(python3 -c "import json;print(json.load(open('../audio/timeline$N.json'))['total'])")
+          F=$(python3 -c "import math;print(math.ceil($T*30))"); H=$((F/2))
+          (EP=ep$N.html node render_ep.js 0 $H out/ep$N > /tmp/r1.log 2>&1) & (EP=ep$N.html node render_ep.js $H $F out/ep$N > /tmp/r2.log 2>&1) & wait
+          echo "frames $(ls out/ep$N | wc -l)/$F"; grep -c ERR /tmp/r1.log /tmp/r2.log || true
+          (cd ../audio && python3 build_audio$N.py > /tmp/a.log 2>&1) || echo audio-fail
+          bash assemble$N.sh > /tmp/m.log 2>&1 || echo mux-fail
+          mkdir -p ../../out/cover ../../out/check$N
+          node shot.js "cover.html?ep=$N&hookA=БЕЖАТЬ&hookB=ПРАВДА&mood=attic" ../../out/cover/cover-seriya-$N.png > /dev/null 2>&1 || echo cover-fail
+          python3 -c "from PIL import Image;Image.open('../../out/cover/cover-seriya-$N.png').convert('RGB').save('../../out/cover/cover-seriya-$N.jpg',quality=92)" || true
+          cd ../../out
+          ffmpeg -v error -i posledniy-online-seriya-$N.mp4 -vf "fps=0.8,scale=270:480,tile=6x4" -q:v 4 check$N/sheet_%02d.jpg || true
+          ffmpeg -v error -i posledniy-online-seriya-$N.mp4 -af ebur128=peak=true -f null - 2>&1 | grep -A12 Summary | grep -E "I:|Peak" > check$N/loud.txt || true
+          ls -la posledniy-online-seriya-$N.mp4 cover/ check$N | wc -l
+      - name: push
+        if: always()
+        env:
+          N: ${{ inputs.n }}
+        run: |
+          cd src
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/k -o IdentitiesOnly=yes"
+          git config user.name "reed-seriya-bot" && git config user.email "actions@users.noreply.github.com"
+          if [ -s "out/posledniy-online-seriya-$N.mp4" ]; then echo ok > "out/DONE-$N"; fi
+          for f in "out/posledniy-online-seriya-$N.mp4" out/cover/cover-seriya-$N.jpg out/cover/cover-seriya-$N.png out/check$N "out/DONE-$N" work/audio/mix${N}f.wav; do [ -e "$f" ] && git add -f "$f" >/dev/null 2>&1; done
+          git commit -qm "Серия $N: результат" >/dev/null 2>&1 && git push -q origin "HEAD:seriya-$N" >/dev/null 2>&1 && echo pushed
+      - name: cleanup
+        if: always()
+        run: rm -rf ~/.ssh/k src
